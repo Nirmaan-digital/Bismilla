@@ -37,6 +37,33 @@ const getAllUsers = async (req, res) => {
   }
 };
 
+const PAID_THRESHOLD = 1;
+const money = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
+
+// A retailer's outstanding is the opening balance still due plus the unpaid
+// part of their bills -- the same sum the payment code keeps in
+// retailers.outstanding.
+const getRetailerBalance = async (db, userId) => {
+  const [[retailer]] = await db.query('SELECT id FROM retailers WHERE user_id = ?', [userId]);
+  if (!retailer) return null;
+  const [[row]] = await db.query(
+    `SELECT
+       COALESCE((SELECT original_amount FROM retailer_opening_balances WHERE retailer_id = ?), 0) AS openingOriginal,
+       COALESCE((SELECT remaining_amount FROM retailer_opening_balances WHERE retailer_id = ?), 0) AS openingRemaining,
+       COALESCE((SELECT SUM(balance) FROM orders WHERE retailer_id = ? AND order_status != 'cancelled' AND balance >= ?), 0) AS billsDue`,
+    [retailer.id, retailer.id, retailer.id, PAID_THRESHOLD]
+  );
+  const openingRemaining = money(row.openingRemaining);
+  const billsDue = money(row.billsDue);
+  return {
+    retailerId: retailer.id,
+    openingOriginal: money(row.openingOriginal),
+    openingRemaining,
+    billsDue,
+    outstanding: money(openingRemaining + billsDue),
+  };
+};
+
 // Get single user by ID
 const getUserById = async (req, res) => {
   try {
@@ -61,10 +88,18 @@ const getUserById = async (req, res) => {
         message: 'User not found'
       });
     }
-    
+
+    const user = rows[0];
+    // Retailers: send the balance so the Edit dialog can show it and let an
+    // admin correct the opening amount.
+    if (user.role === 'retailer') {
+      const balance = await getRetailerBalance(pool, user.id);
+      if (balance) user.balance = balance;
+    }
+
     res.status(200).json({
       success: true,
-      data: rows[0]
+      data: user
     });
   } catch (error) {
     console.error('❌ Error fetching user:', error);
@@ -283,7 +318,11 @@ const createUser = async (req, res) => {
 const updateUser = async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, email, phone, role, status } = req.body;
+    const { name, phone, role, status } = req.body;
+    // Email is unique, so a blank one is stored as NULL rather than ''.
+    const email = typeof req.body.email === 'string' && req.body.email.trim() && req.body.email.trim() !== 'N/A'
+      ? req.body.email.trim()
+      : null;
     if (role === 'superadmin') {
       return res.status(403).json({ success: false, message: 'That role cannot be given here' });
     }
@@ -329,13 +368,81 @@ const updateUser = async (req, res) => {
       }
     }
     
-    // Update user - with email
-    await pool.query(`
-      UPDATE users 
-      SET name = ?, email = ?, phone = ?, role = ?, status = ?
-      WHERE id = ?
-    `, [name, email, phone, role, status, id]);
-    
+    // Opening outstanding (retailers only; admin or super admin): the balance
+    // entered when the shop was added. Sent only when it is being changed.
+    const { openingOutstanding } = req.body;
+    let newOpening = null;
+    if (openingOutstanding !== undefined && openingOutstanding !== null && openingOutstanding !== '') {
+      newOpening = money(openingOutstanding);
+      if (!Number.isFinite(parseFloat(openingOutstanding)) || newOpening < 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Opening outstanding must be a number 0 or greater',
+        });
+      }
+    }
+
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+
+      await connection.query(`
+        UPDATE users
+        SET name = ?, email = ?, phone = ?, role = ?, status = ?
+        WHERE id = ?
+      `, [name, email, phone, role, status, id]);
+
+      if (newOpening !== null) {
+        const [[retailer]] = await connection.query(
+          'SELECT id FROM retailers WHERE user_id = ? FOR UPDATE',
+          [id]
+        );
+        if (!retailer) {
+          await connection.rollback();
+          return res.status(400).json({ success: false, message: 'Opening outstanding is only for retailers' });
+        }
+
+        const [[opening]] = await connection.query(
+          'SELECT id, original_amount, remaining_amount FROM retailer_opening_balances WHERE retailer_id = ? FOR UPDATE',
+          [retailer.id]
+        );
+        const oldRemaining = money(opening?.remaining_amount);
+        if (newOpening !== oldRemaining) {
+          if (opening) {
+            // Move the original by the same amount, so payments already made
+            // against the opening balance still count.
+            const newOriginal = Math.max(money(opening.original_amount) + (newOpening - oldRemaining), newOpening);
+            await connection.query(
+              'UPDATE retailer_opening_balances SET original_amount = ?, remaining_amount = ? WHERE id = ?',
+              [money(newOriginal), newOpening, opening.id]
+            );
+          } else {
+            await connection.query(
+              `INSERT INTO retailer_opening_balances (retailer_id, original_amount, remaining_amount, notes)
+               VALUES (?, ?, ?, ?)`,
+              [retailer.id, newOpening, newOpening, `Opening balance set by ${req.user?.name || 'admin'}`]
+            );
+          }
+
+          await connection.query(
+            `UPDATE retailers SET outstanding = (
+               COALESCE((SELECT remaining_amount FROM retailer_opening_balances WHERE retailer_id = ?), 0) +
+               COALESCE((SELECT SUM(balance) FROM orders WHERE retailer_id = ? AND order_status != 'cancelled' AND balance >= ?), 0)
+             ) WHERE id = ?`,
+            [retailer.id, retailer.id, PAID_THRESHOLD, retailer.id]
+          );
+          req.auditSummary = `Opening outstanding for ${name} changed from ₹${oldRemaining} to ₹${newOpening}`;
+        }
+      }
+
+      await connection.commit();
+    } catch (err) {
+      await connection.rollback();
+      throw err;
+    } finally {
+      connection.release();
+    }
+
     // Get updated user
     const [updated] = await pool.query(`
       SELECT 

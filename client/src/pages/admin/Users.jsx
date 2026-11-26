@@ -22,8 +22,10 @@ import Badge from '../../components/common/Badge';
 import SearchInput from '../../components/common/SearchInput';
 import Modal from '../../components/common/Modal';
 import EmptyState from '../../components/common/EmptyState';
-import { userService } from '../../services/userService';
+import { userService } from '../../services/userService';
 import BrandLoader from '../../components/brand/BrandLoader';
+
+const inr = (v) => `₹${(Number(v) || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
 const Users = () => {
   const [users, setUsers] = useState([]);
@@ -47,6 +49,9 @@ const Users = () => {
   });
   const [formErrors, setFormErrors] = useState({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // Retailer balance shown in the Edit dialog (loaded when it opens).
+  const [balance, setBalance] = useState(null);
+  const [balanceLoading, setBalanceLoading] = useState(false);
 
   // Load users from database
   useEffect(() => {
@@ -60,8 +65,14 @@ const Users = () => {
       const response = await userService.getAllUsers();
       if (response.success) {
         // Format user data to match frontend structure
+        // Serial numbers count up from 1 in the order accounts were created,
+        // instead of showing the database id (which skips numbers after
+        // deletions).
+        const oldestFirst = [...response.data].sort((a, b) => a.id - b.id);
+        const serialById = new Map(oldestFirst.map((u, i) => [u.id, i + 1]));
         const formattedUsers = response.data.map(user => ({
           id: user.id,
+          serial: serialById.get(user.id),
           name: user.name,
           email: user.email || 'N/A',
           phone: user.phone,
@@ -125,7 +136,7 @@ const Users = () => {
   const validateForm = () => {
     const errors = {};
     if (!formData.name.trim()) errors.name = 'Name is required';
-    if (!formData.email.trim()) errors.email = 'Email is required';
+    if (!isEditModalOpen && !formData.email.trim()) errors.email = 'Email is required';
     if (!formData.phone.trim()) errors.phone = 'Phone is required';
     if (formData.phone.length < 10) errors.phone = 'Phone must be 10 digits';
     if (!formData.role) errors.role = 'Role is required';
@@ -138,6 +149,12 @@ const Users = () => {
     }
     if (!isEditModalOpen) {
       if (!formData.password) errors.password = 'Password is required';
+      if (formData.password.length < 6) errors.password = 'Password must be at least 6 characters';
+      if (formData.password !== formData.confirmPassword) {
+        errors.confirmPassword = 'Passwords do not match';
+      }
+    } else if (formData.password || formData.confirmPassword) {
+      // Editing: a new password is optional, but checked when typed.
       if (formData.password.length < 6) errors.password = 'Password must be at least 6 characters';
       if (formData.password !== formData.confirmPassword) {
         errors.confirmPassword = 'Passwords do not match';
@@ -196,14 +213,26 @@ const Users = () => {
         role: formData.role,
         status: formData.status
       };
-      
+      // Only sent when it was actually changed.
+      const openingChanged =
+        balance &&
+        formData.openingOutstanding !== '' &&
+        Number(formData.openingOutstanding) !== Number(balance.openingRemaining);
+      if (openingChanged) userData.openingOutstanding = formData.openingOutstanding;
+
       const response = await userService.updateUser(selectedUser.id, userData);
-      
+
       if (response.success) {
+        let message = 'User updated successfully!';
+        if (formData.password) {
+          const pw = await userService.updatePassword(selectedUser.id, formData.password);
+          if (!pw.success) throw new Error(pw.message || 'User saved, but the password could not be changed');
+          message = `User updated and password changed. ${selectedUser.name} will need to log in again with the new password.`;
+        }
         await loadUsers();
         setIsEditModalOpen(false);
         resetForm();
-        alert('User updated successfully!');
+        alert(message);
       } else {
         alert(response.message || 'Failed to update user');
       }
@@ -269,14 +298,15 @@ const Users = () => {
     });
     setFormErrors({});
     setSelectedUser(null);
+    setBalance(null);
   };
 
   // Open edit modal
-  const openEditModal = (user) => {
+  const openEditModal = async (user) => {
     setSelectedUser(user);
     setFormData({
       name: user.name,
-      email: user.email,
+      email: user.email === 'N/A' ? '' : user.email,
       phone: user.phone,
       role: user.role,
       password: '',
@@ -284,7 +314,23 @@ const Users = () => {
       status: user.status.toLowerCase(),
       openingOutstanding: '',
     });
+    setFormErrors({});
+    setBalance(null);
     setIsEditModalOpen(true);
+
+    if (user.role === 'retailer') {
+      setBalanceLoading(true);
+      try {
+        const res = await userService.getUserById(user.id);
+        const b = res?.data?.balance || null;
+        setBalance(b);
+        if (b) setFormData((f) => ({ ...f, openingOutstanding: String(b.openingRemaining) }));
+      } catch (err) {
+        console.error('Could not load the retailer balance:', err);
+      } finally {
+        setBalanceLoading(false);
+      }
+    }
   };
 
   // Open delete modal
@@ -417,7 +463,7 @@ const Users = () => {
                         </div>
                         <div>
                           <p className="text-sm font-medium text-ink">{user.name}</p>
-                          <p className="text-xs text-muted">{user.id}</p>
+                          <p className="text-xs text-muted">No. {user.serial}</p>
                         </div>
                       </div>
                     </td>
@@ -741,7 +787,7 @@ const Users = () => {
 
           <div>
             <label className="block text-sm font-medium text-ink mb-1.5">
-              Email Address <span className="text-danger">*</span>
+              Email Address
             </label>
             <input
               type="email"
@@ -818,11 +864,109 @@ const Users = () => {
             </select>
           </div>
 
-          <div className="p-4 bg-cream rounded-lg">
-            <p className="text-sm text-muted">
-              <FiKey className="inline w-4 h-4 mr-2" />
-              Leave password fields empty to keep current password.
+          {/* Retailer balance. The super admin can correct the opening
+              outstanding entered when the shop was added; the total then
+              updates (opening still due + unpaid bills). */}
+          {selectedUser?.role === 'retailer' && (
+            <div className="p-4 bg-cream rounded-lg space-y-3">
+              {balanceLoading ? (
+                <p className="text-sm text-muted">Loading balance…</p>
+              ) : balance ? (
+                <>
+                  <div className="grid grid-cols-3 gap-3 text-sm">
+                    <div>
+                      <p className="text-xs text-muted">Total outstanding</p>
+                      <p className="font-semibold text-ink">
+                        {inr(
+                          formData.openingOutstanding !== '' && !Number.isNaN(Number(formData.openingOutstanding))
+                            ? Number(formData.openingOutstanding) + balance.billsDue
+                            : balance.outstanding
+                        )}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-muted">Opening still due</p>
+                      <p className="font-semibold text-ink">{inr(balance.openingRemaining)}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-muted">Unpaid bills</p>
+                      <p className="font-semibold text-ink">{inr(balance.billsDue)}</p>
+                    </div>
+                  </div>
+                  <div>
+                      <label className="block text-sm font-medium text-ink mb-1.5">
+                        Opening Outstanding Balance
+                      </label>
+                      <div className="relative">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted">₹</span>
+                        <input
+                          type="number"
+                          name="openingOutstanding"
+                          value={formData.openingOutstanding}
+                          onChange={handleInputChange}
+                          min="0"
+                          step="1"
+                          className={`w-full pl-8 pr-4 py-2.5 bg-white border rounded-lg focus:ring-2 focus:ring-gold focus:border-transparent outline-none transition ${
+                            formErrors.openingOutstanding ? 'border-danger' : 'border-line'
+                          }`}
+                        />
+                      </div>
+                      {formErrors.openingOutstanding && (
+                        <p className="mt-1 text-sm text-danger">{formErrors.openingOutstanding}</p>
+                      )}
+                      <p className="mt-1 text-xs text-muted">
+                        The old balance this shop still owes from before joining. Bills are changed from Orders and Payments, not here. Every change is saved in the Activity Log.
+                      </p>
+                    </div>
+                </>
+              ) : (
+                <p className="text-sm text-muted">Balance not available for this retailer.</p>
+              )}
+            </div>
+          )}
+
+          <div className="pt-2 border-t border-line">
+            <p className="text-sm font-medium text-ink mb-3 flex items-center">
+              <FiKey className="w-4 h-4 mr-2" />
+              Change Password
             </p>
+            <div className="space-y-3">
+              <div>
+                <input
+                  type="password"
+                  name="password"
+                  value={formData.password}
+                  onChange={handleInputChange}
+                  placeholder="New password (minimum 6 characters)"
+                  autoComplete="new-password"
+                  className={`w-full px-4 py-2.5 border rounded-lg focus:ring-2 focus:ring-gold focus:border-transparent outline-none transition ${
+                    formErrors.password ? 'border-danger' : 'border-line'
+                  }`}
+                />
+                {formErrors.password && (
+                  <p className="mt-1 text-sm text-danger">{formErrors.password}</p>
+                )}
+              </div>
+              <div>
+                <input
+                  type="password"
+                  name="confirmPassword"
+                  value={formData.confirmPassword}
+                  onChange={handleInputChange}
+                  placeholder="Confirm new password"
+                  autoComplete="new-password"
+                  className={`w-full px-4 py-2.5 border rounded-lg focus:ring-2 focus:ring-gold focus:border-transparent outline-none transition ${
+                    formErrors.confirmPassword ? 'border-danger' : 'border-line'
+                  }`}
+                />
+                {formErrors.confirmPassword && (
+                  <p className="mt-1 text-sm text-danger">{formErrors.confirmPassword}</p>
+                )}
+              </div>
+              <p className="text-xs text-muted">
+                Leave empty to keep the current password. After a change, the user is signed out and logs in with the new one.
+              </p>
+            </div>
           </div>
         </div>
       </Modal>
